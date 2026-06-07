@@ -1,0 +1,595 @@
+qt-smart-video-analyzer 面试速记
+================================
+
+终极目标
+--------
+这个项目不是单纯为了跑功能，而是为了在 C++/Qt 客户端、音视频、智能视觉相关面试中能讲清楚：
+1. 为什么这样设计。
+2. 核心模块怎么协作。
+3. 出问题怎么定位。
+4. 和岗位 JD 的关键词如何对应。
+
+
+当前阶段：Qt 工程骨架 + 模拟视频流
+----------------------------------
+
+已经完成：
+- CMake + Qt Widgets 工程。
+- MainWindow 主窗口。
+- VideoWidget 自定义显示控件。
+- StreamWorker 模拟视频流 worker。
+- QThread + QObject::moveToThread 线程模型。
+- QTimer 在 worker 线程中定时生成模拟视频帧。
+
+
+面试高频问题 1：为什么 UI 线程不能直接解码或推理？
+------------------------------------------------------
+回答：
+Qt 的 UI 线程负责事件循环、界面绘制和用户交互。如果把拉流、解码、AI 推理这类耗时任务放在 UI 线程中，一旦网络阻塞或计算耗时变高，窗口就会卡死。
+所以项目中把视频帧生产逻辑放到 StreamWorker，并移动到独立 QThread 中。UI 线程只接收 frameReady 信号并刷新 VideoWidget。
+
+关键词：
+- UI thread
+- worker thread
+- event loop
+- queued connection
+- responsiveness
+
+
+面试高频问题 2：为什么使用 QObject + moveToThread？
+---------------------------------------------------
+回答：
+QObject + moveToThread 是 Qt 中比较推荐的 worker object 写法。业务对象 StreamWorker 仍然是 QObject，可以使用 signal/slot、QTimer 和事件循环。
+相比把所有逻辑直接写进 QThread::run()，这种方式更符合 Qt 的对象模型，也更方便做 start/stop、状态通知和资源释放。
+
+当前代码链路：
+MainWindow 创建 QThread 和 StreamWorker
+StreamWorker::moveToThread(thread)
+thread started -> StreamWorker::start
+StreamWorker frameReady -> VideoWidget::setFrame
+StreamWorker finished -> thread quit
+thread finished -> deleteLater
+
+
+面试高频问题 3：为什么 worker 中用 QTimer，不用 while 死循环？
+--------------------------------------------------------------
+回答：
+如果 worker 的 slot 里写 while 死循环，worker 线程的事件循环会被占住，stop() 这类 queued signal 可能无法及时处理，线程退出也容易卡住。
+QTimer 的方式让 worker 线程事件循环保持运行，每次 timeout 生成一帧。这样 start、stop、状态通知都能通过 Qt 事件循环稳定执行。
+
+一句话版：
+QTimer 不是为了“定时器炫技”，而是为了让 worker 线程保持可响应。
+
+
+面试高频问题 4：为什么先用 QImage 显示？
+----------------------------------------
+回答：
+第一阶段目标是验证 worker 到 UI 的帧传递和显示链路。QImage 是 Qt 常用的图像载体，按值传递时生命周期清晰，适合先跑通 MVP。
+后续接入 FFmpeg 后，可以先用 sws_scale 把 AVFrame 转成 RGB，再封装成 QImage 发送到 VideoWidget。
+性能优化阶段再考虑 YUV420P + QOpenGLWidget + shader 转 RGB。
+
+
+当前架构
+--------
+MainWindow
+  |
+  | start / stop
+  v
+StreamWorker 运行在 QThread 中
+  |
+  | frameReady(QImage, serial, fps)
+  v
+VideoWidget 运行在 UI 线程中
+  |
+  v
+paintEvent 绘制视频帧和状态信息
+
+
+下一阶段：FFmpeg 最小接入
+------------------------
+目标：
+1. 找到 FFmpeg 头文件、库文件和 DLL。
+2. 在 CMake 中链接 avformat、avcodec、avutil、swscale。
+3. 在程序中打印 av_version_info()。
+4. 再读取本地视频第一帧。
+
+面试要点：
+- FFmpeg 链接成功只是环境验证，不等于会音视频。
+- 真正要会讲的是 AVFormatContext、AVCodecContext、AVPacket、AVFrame。
+- 第一阶段只处理视频，不处理音频，理由是项目目标是智能视频分析，不是完整播放器。
+
+阶段记录：2026-06-05 FFmpeg 最小接入
+----------------------------------
+已经完成：
+- 将 FFmpeg 开发包整理到项目内 third_party/ffmpeg，项目不依赖 D 盘其他旧工程目录。
+- CMake 默认从 third_party/ffmpeg/include 和 third_party/ffmpeg/lib 查找头文件与 MinGW import library。
+- 程序真实链接 avformat、avcodec、avutil、swscale，并在主窗口显示 av_version_info() 和各库版本。
+- Windows 构建后自动复制 FFmpeg 运行时 DLL 到 build 目录，避免启动时找不到 avformat-xx.dll。
+
+面试高频问题 5：为什么有 ffmpeg.exe 还要 FFmpeg 开发包？
+--------------------------------------------------
+回答：ffmpeg.exe 是命令行工具，适合转码、拉流、排查流信息，但 C++ 程序要调用 FFmpeg API，需要三类东西：头文件、链接库和运行时 DLL。头文件用于编译期识别 AVFormatContext、AVPacket 等类型；libavformat.dll.a 这类 import library 用于链接期解析符号；avformat-xx.dll 等 DLL 用于运行期真正加载实现。所以只装 ffmpeg.exe 不等于能开发音视频客户端。
+
+面试高频问题 6：为什么第一步只验证 av_version_info()，不直接写解码？
+-----------------------------------------------------------
+回答：音视频项目最容易卡在环境链路上，比如头文件版本和 DLL 不匹配、MinGW/MSVC 库混用、运行时 DLL 缺失。先做 av_version_info() 是一个最小闭环：能编译说明头文件没问题，能链接说明 import library 没问题，能启动显示版本说明 DLL 没问题。这个闭环通过后，再写解封装、解码、像素格式转换，排错范围会小很多。
+
+面试高频问题 7：为什么选择 avformat、avcodec、avutil、swscale？
+-------------------------------------------------------
+回答：avformat 负责打开输入源和解封装，后续 RTSP、本地文件、网络流都会从这里进入；avcodec 负责把压缩包解码成原始帧；avutil 提供基础类型、错误码、内存与版本工具；swscale 负责像素格式转换，比如把 YUV420P 转成 RGB，先交给 Qt 的 QImage 显示。这个组合覆盖了“能拉流、能解码、能显示”的最小视频链路。
+
+阶段记录：2026-06-05 本地 MP4 解码显示
+--------------------------------
+已经完成：
+- 在 resources/samples/test_pattern.mp4 生成 5 秒 H.264/YUV420P 测试视频。
+- 新增 FfmpegDecoder，将 FFmpeg C API 封装在独立类中。
+- 实现 avformat_open_input、avformat_find_stream_info、av_find_best_stream、avcodec_open2。
+- 实现 av_read_frame -> avcodec_send_packet -> avcodec_receive_frame -> sws_scale -> QImage。
+- StreamWorker 优先播放本地样例视频，失败时自动回退到 synthetic stream。
+- Qt 界面验证通过，窗口显示彩条视频，状态为 Playing FFmpeg sample 640x360 @ 25.0 FPS。
+
+面试高频问题 8：本地视频从文件到界面显示的完整流程是什么？
+------------------------------------------------
+回答：先用 avformat_open_input 打开文件，再用 avformat_find_stream_info 读取流信息，通过 av_find_best_stream 找到视频流；拿到 AVCodecParameters 后用 avcodec_find_decoder 找解码器，创建并打开 AVCodecContext。循环中 av_read_frame 读 AVPacket，只处理视频流包；avcodec_send_packet 送入解码器，avcodec_receive_frame 取出 AVFrame；由于解码得到的通常是 YUV420P，Qt 的 QPainter 更适合直接画 RGB 图像，所以使用 sws_scale 转成 RGB24，再封装成 QImage，通过 frameReady 信号发给 VideoWidget 绘制。
+
+面试高频问题 9：为什么要把 FFmpeg 解码封装成 FfmpegDecoder？
+---------------------------------------------------
+回答：FFmpeg API 偏底层，涉及上下文、包、帧、错误码和资源释放。如果把这些逻辑直接写进 MainWindow 或 VideoWidget，会导致 UI 和解码强耦合，后续接 RTSP、多路视频和 ONNX 推理都会变乱。FfmpegDecoder 的边界是“输入一个视频源，输出一帧 QImage”，外层只关心是否成功、帧尺寸和 FPS，内部负责解封装、解码、像素格式转换和资源释放。这个设计让项目更容易扩展，也更容易定位问题。
+
+面试高频问题 10：为什么需要处理 EAGAIN 和 EOF？
+-----------------------------------------
+回答：FFmpeg 新版解码 API 是 send/receive 模型，不是送一个 packet 就一定立刻得到一帧。遇到 EAGAIN 表示当前阶段需要更多输入或需要先取出已有输出；遇到 EOF 表示输入结束后还要向解码器发送空 packet，把解码器内部缓存的 B 帧等剩余帧 flush 出来。如果不处理这些状态，视频可能丢尾帧，或者在某些编码结构下读帧逻辑不稳定。
+
+阶段记录：2026-06-05 视频源输入与解码自检
+----------------------------------
+已经完成：
+- 主窗口增加 Source 输入框，支持本地文件路径，也为后续 rtsp://、http:// 网络流预留入口。
+- 增加 Browse 按钮，可以选择本地 mp4/mkv/avi/mov/flv/h264 等视频文件。
+- StreamWorker 不再硬编码样例视频，而是接收 MainWindow 传入的视频源。
+- 新增 source_paths 模块，统一处理默认样例路径、网络源判断和 source 展示名。
+- 新增 DecodeSelfTest 命令行自检程序，可不打开 GUI，直接验证 FFmpeg 是否能读到第一帧。
+
+验证命令：
+```powershell
+.\build\DecodeSelfTest.exe
+```
+
+当前验证结果：
+```text
+Decode self-test OK: frame=640x360 source=.../resources/samples/test_pattern.mp4
+```
+
+面试高频问题 11：为什么要把固定样例视频改成可输入 Source？
+------------------------------------------------
+回答：固定样例视频只能证明 demo 能跑，不能体现真实客户端能力。实际视频客户端面对的是不同来源：本地文件、RTSP 摄像头、HTTP/FLV 流等。FFmpeg 的输入抽象本身就是 URL/path，所以 UI 层只需要收集 source 字符串，worker 层把 source 交给 FfmpegDecoder。这样后续接 RTSP 时，主链路不用推翻，只需要增加网络超时、重连和状态管理。
+
+面试高频问题 12：DecodeSelfTest 有什么意义？
+-----------------------------------
+回答：它把“解码链路是否正常”和“GUI 是否正常”拆开。GUI 播不出来时，先跑 DecodeSelfTest：如果自检失败，问题大概率在 FFmpeg 依赖、输入源、解封装或解码；如果自检成功，问题就更可能在 worker 线程、信号槽传递或 VideoWidget 绘制。这个思路体现的是工程排障能力，不是只会堆功能。
+
+阶段记录：2026-06-05 RTSP/网络流超时与中断
+------------------------------------
+已经完成：
+- FfmpegDecoder 增加 OpenOptions，可配置网络调优、打开超时、读帧超时和 RTSP TCP 传输。
+- 接入 FFmpeg interrupt_callback，open/find_stream_info/read_frame 阻塞超过阈值会被打断。
+- StreamWorker 增加 requestStop()，UI 点击 Stop 或窗口析构时先 DirectConnection 设置中断标志，再 queued stop 做资源释放。
+- 网络流打开时默认使用 rtsp_transport=tcp，并设置 fflags=nobuffer、flags=low_delay、max_delay 等低延迟倾向参数。
+- 网络读帧失败后最多重连 3 次，失败后回退到 synthetic stream，避免无限卡死。
+- DecodeSelfTest 支持网络源参数，可用于验证 RTSP 地址是否可打开。
+
+验证命令：
+```powershell
+.\build\DecodeSelfTest.exe
+.\build\DecodeSelfTest.exe rtsp://127.0.0.1:8554/not_exist
+```
+
+当前验证结果：
+```text
+Decode self-test OK: frame=640x360 source=.../resources/samples/test_pattern.mp4
+Decode self-test open failed: Open input failed: interrupted or timed out
+```
+
+面试高频问题 13：RTSP 打不开或网络卡住时，怎么保证程序不卡死？
+--------------------------------------------------
+回答：只把拉流放到 worker 线程还不够，因为 worker 线程自己也可能阻塞在 avformat_open_input 或 av_read_frame。项目里使用 FFmpeg 的 interrupt_callback，在打开输入、读取流信息、读帧时设置超时计时器；如果超过阈值或用户点击 Stop，就返回中断信号让 FFmpeg 退出阻塞调用。UI 点击 Stop 时先用 DirectConnection 设置原子中断标志，再用 queued stop 在 worker 线程里释放资源。
+
+面试高频问题 14：为什么 Stop 不只用 queued connection？
+---------------------------------------------
+回答：queued connection 依赖目标线程事件循环处理消息。如果 worker 正在 FFmpeg 阻塞调用里，事件循环暂时处理不到 stop slot。项目把停止分成两层：requestStop 只设置 atomic 标志和 FFmpeg interrupt，可以安全地 DirectConnection 调用；真正停止 QTimer、close decoder、释放资源仍然 queued 到 worker 线程执行。这样既能及时打断阻塞，又避免跨线程释放 FFmpeg 资源。
+
+面试高频问题 15：RTSP 为什么默认用 TCP？
+--------------------------------
+回答：UDP 延迟可能更低，但更容易受丢包、NAT、防火墙影响；TCP 稳定性更好，适合实习项目和面试演示阶段先保证“能稳定打开、能稳定恢复”。项目先默认 rtsp_transport=tcp，后续可以在 UI 中做 UDP/TCP 可选。这个取舍不是说 TCP 永远最好，而是当前阶段优先稳定性和可演示性。
+
+阶段记录：2026-06-05 本地 RTSP 闭环演示
+--------------------------------
+已经完成：
+- 下载 MediaMTX 到项目内 tools/mediamtx，未污染 C 盘其他目录。
+- 新增 tools/start_rtsp_server.ps1，用于启动本地 RTSP 服务端。
+- 新增 tools/push_sample_rtsp.ps1，用 FFmpeg 将 test_pattern.mp4 循环推流到 rtsp://127.0.0.1:8554/sample。
+- 新增 docs/rtsp_demo.md，记录完整演示步骤、预期日志和排错方法。
+- 使用 DecodeSelfTest 成功拉取真实 RTSP 流并解码第一帧。
+
+验证命令：
+```powershell
+.\build\DecodeSelfTest.exe rtsp://127.0.0.1:8554/sample
+```
+
+当前验证结果：
+```text
+Decode self-test OK: frame=640x360 source=rtsp://127.0.0.1:8554/sample
+```
+
+面试高频问题 16：没有真实摄像头，怎么证明你做了 RTSP？
+-----------------------------------------------
+回答：我用 MediaMTX 在本地搭建 RTSP 服务端，用 FFmpeg 将固定 H.264 样例视频循环推送到 rtsp://127.0.0.1:8554/sample，再用项目里的 DecodeSelfTest 和 GUI 客户端拉流验证。这样测试源稳定、可复现，不依赖外部摄像头和网络环境。这个闭环证明的是：服务端发布、客户端拉流、H.264 解码、YUV/RGB 转换和 Qt 显示链路都可以跑通。
+
+面试高频问题 17：为什么要自己搭本地 RTSP 服务，而不是直接找网上地址？
+---------------------------------------------------------
+回答：网上 RTSP 地址不可控，可能失效、卡顿或格式变化，不适合做稳定开发和面试演示。本地 RTSP 服务可以固定编码格式、分辨率、帧率和路径，问题更容易定位。等本地链路稳定后，再接真实摄像头或公网流，风险会小很多。
+
+阶段记录：2026-06-05 电脑摄像头 RTSP 推流
+--------------------------------
+已经完成：
+- 使用 FFmpeg DirectShow 枚举到本机视频设备：Integrated Camera。
+- 查询摄像头支持 640x360/30、1280x720/30 等采集格式。
+- 新增 tools/list_dshow_devices.ps1，用于列出摄像头和音频设备。
+- 新增 tools/push_camera_rtsp.ps1，将 Integrated Camera 编码为 H.264 并推送到 rtsp://127.0.0.1:8554/camera。
+- GUI 新增 Camera RTSP 快捷按钮，一键填入摄像头 RTSP 地址。
+- 使用 DecodeSelfTest 成功拉取摄像头 RTSP 流并解码第一帧。
+
+验证命令：
+```powershell
+.\build\DecodeSelfTest.exe rtsp://127.0.0.1:8554/camera
+```
+
+当前验证结果：
+```text
+Decode self-test OK: frame=640x360 source=rtsp://127.0.0.1:8554/camera
+```
+
+面试高频问题 18：摄像头接入为什么还是走 RTSP，而不是 Qt 直接打开摄像头？
+-----------------------------------------------------------
+回答：这个项目的核心定位是智能视频流分析客户端，不是本地摄像头工具。让摄像头先通过 FFmpeg 推成 RTSP，再由客户端按统一 source 拉流，可以复用已有的 FFmpeg 解码、超时、中断、重连和显示链路。后续真实摄像头、IPC 网络摄像头、本地测试摄像头，在客户端侧都是 URL/source，只是来源不同。这样架构更统一，也更贴近安防监控和工业视觉客户端场景。
+
+面试高频问题 19：摄像头推流参数为什么选 640x360/30？
+---------------------------------------------
+回答：本机摄像头支持多种分辨率，但演示阶段优先稳定和低 CPU。640x360/30 足够证明实时采集、编码、RTSP 发布和客户端拉流解码；如果直接上 1280x720，编码压力更高，演示风险更大。项目后续可以把分辨率和帧率做成脚本参数或 UI 配置。
+
+阶段记录：2026-06-05 摄像头 RTSP 低延迟优化
+----------------------------------
+问题现象：
+- 初版摄像头 RTSP 演示中，晃手后画面约 4-5 秒才反应。
+- MediaMTX 日志出现 reader is too slow, discarding frames，说明客户端读取 RTSP 数据不够连续，服务端已经在丢帧保护。
+
+根因分析：
+- 不是 Qt/FFmpeg 技术栈过时，而是初版 worker 用 QTimer 按 FPS 一帧一帧读网络流。
+- 本地文件适合按 FPS 播放，但 RTSP 实时流应该持续消费 socket 数据，否则旧帧在服务端或客户端缓冲里排队。
+- 摄像头演示链路本身也比真实 IPC 摄像头多一层本机采集、软件编码和 RTSP 转发。
+
+已经完成：
+- 摄像头推流端降低 DirectShow 缓冲，使用 x264 ultrafast + zerolatency。
+- 推流端关闭 B 帧、lookahead，并设置 muxdelay/muxpreload 为 0，启用 flush_packets。
+- 拉流端降低 probesize/analyzeduration，设置 reorder_queue_size=0、low_delay、max_delay。
+- 网络流播放时启用 low-latency mode：worker 使用 QTimer(0) 连续读取；本地文件仍按 FPS 播放。
+- 网络 socket buffer 提升到 1MB，允许短时间波动，但客户端不再按旧帧节奏慢慢消费。
+- 复测结果：摄像头画面几乎可以做到实时。
+
+面试高频问题 20：为什么低延迟优化后反而允许更大的 socket buffer？
+-------------------------------------------------------
+回答：低延迟不是简单把所有缓冲都设成 0。完全没有缓冲会导致网络或调度稍有抖动就断流；关键是不能让旧帧排队慢慢播放。项目里一方面降低 probe、重排序和编码延迟，另一方面给 socket 留少量余量，同时让 worker 连续读取网络流、追最新帧。这样内存稍微多用一些，但实时性和稳定性更平衡。
+
+面试高频问题 21：为什么本地文件和 RTSP 流的读取策略不同？
+-----------------------------------------------
+回答：本地文件是离线媒体，按源 FPS 定时读可以保持正常播放速度；RTSP 是实时流，数据源一直在产生新帧，客户端如果也按固定 timer 慢慢读，就可能落后并造成延迟堆积。项目里本地文件仍按 FPS 播放，网络流使用连续读取模式，让客户端尽快消费 socket 数据，UI 只显示最新收到的帧。
+
+面试高频问题 22：丢帧一定是坏事吗？
+-------------------------------
+回答：对离线播放器来说丢帧通常不好；但对实时监控/工业视觉来说，低延迟优先级往往高于完整播放每一帧。如果处理不过来，宁愿丢旧帧也不能把几秒前的画面排队播完。实时系统更关心“当前画面”和“端到端延迟”，所以主动丢旧帧是合理策略。
+
+阶段记录：2026-06-05 运行统计与截图保存
+--------------------------------
+已经完成：
+- GUI 顶部增加 Frame/FPS/Size 运行统计，播放时实时更新。
+- Start 按钮文案从 Start sample video 改为 Start，适配本地文件、RTSP、摄像头等多种 source。
+- VideoWidget 暴露 currentFrame()/hasFrame()，用于保存当前画面。
+- GUI 增加 Snapshot 按钮，将当前帧保存为 PNG 到项目内 captures 目录。
+- 截图保存成功后在状态栏显示完整路径。
+
+面试高频问题 23：为什么要加运行统计？
+-------------------------------
+回答：音视频项目不能只靠“感觉流畅”。Frame/FPS/Size 是最基础的运行观测指标，可以证明解码链路持续产帧、显示帧率是否稳定、输入源分辨率是否符合预期。后续还可以扩展解码耗时、渲染耗时、丢帧数和端到端延迟。
+
+面试高频问题 24：截图保存有什么工程价值？
+--------------------------------
+回答：截图不是单纯小功能，它是演示和排障证据。比如测试 RTSP、检测框叠加、AI 结果时，可以保存当前帧，用来对比算法效果、复现问题和写项目文档。项目把截图保存到 captures 目录，避免散落到系统其他位置。
+阶段记录：2026-06-05 单路/四宫格视频墙布局
+----------------------------------
+已经完成：
+- MainWindow 从单个 VideoWidget 扩展为 4 个 VideoWidget 通道。
+- GUI 增加 Single / 2x2 按钮，支持单路大画面和四宫格布局切换。
+- 当前播放链路仍连接到主通道，另外三个通道作为多路显示占位。
+- Snapshot 继续保存主通道当前帧，Frame/FPS/Size 统计继续跟随主通道更新。
+- VideoWidget 最小尺寸调整为 320x180，四宫格时不会被单路 640x360 尺寸撑爆。
+- 状态栏文字做了省略处理，小窗口或四宫格下不会挤出控件。
+
+面试高频问题 25：为什么先做四宫格布局，而不是一上来就接四路 RTSP？
+------------------------------------------------
+答：四路 RTSP 的难点不只是 UI 显示，还包括多路 worker 生命周期、网络超时、重连、队列长度、CPU 占用和主线程刷新压力。先把视频墙布局和主通道播放稳定下来，可以把“显示矩阵”和“多路拉流调度”拆开验证。这样后续扩展到 4 个 StreamWorker 时，只需要把每路 source 绑定到对应 VideoWidget，而不需要同时重构 UI、解码和线程管理。
+
+面试高频问题 26：四宫格显示怎么避免 UI 卡顿？
+--------------------------------
+答：UI 线程只负责绘制最新帧，不做拉流和解码。每一路视频后续都会对应独立 worker 或受控线程池任务，worker 通过 queued signal 把最新 QImage 交给对应 VideoWidget。对于实时流，如果处理不过来，应优先丢旧帧、保最新帧，而不是让 UI 把历史帧排队慢慢画完。这样多路显示时关注的是实时性和可响应性，而不是离线播放器式的“每帧必播”。
+
+阶段记录：2026-06-05 多通道 source 绑定与独立 worker
+----------------------------------
+已经完成：
+- GUI 增加 Channel 1-4 下拉选择框。
+- 每个 Channel 保存自己的 Source，切换通道时 Source 输入框会同步切换。
+- Start/Stop 作用于当前选中的 Channel。
+- 每个 Channel 拥有独立的 QThread + StreamWorker，可以分别启动、停止和显示不同视频源。
+- Single 模式显示当前选中的 Channel；2x2 模式同时显示四个 Channel。
+- Snapshot 保存当前选中 Channel 的画面。
+
+面试高频问题 27：多路视频为什么不共用一个 worker？
+--------------------------------
+答：不同视频源的网络状态、解码耗时、帧率和重连节奏都可能不同。如果所有 source 共用一个 worker，一个通道阻塞或重连就可能拖慢其他通道。当前设计是每个 Channel 对应独立 QThread + StreamWorker，UI 层只根据通道索引把 frameReady 分发到对应 VideoWidget。这样单路异常不会直接影响其他画面，后续也方便给每路加独立状态、丢帧统计和重连策略。
+
+面试高频问题 28：当前多路方案有什么后续优化空间？
+--------------------------------
+答：当前为了清晰和稳定，采用“一路 source 一个 worker 线程”的模型，适合 4 路以内的客户端演示。后续如果扩展到 16 路或更多，需要考虑线程池、解码任务调度、硬件解码、YUV 直接上传 GPU、以及只保留最新帧的有界队列。也就是说，现在这个版本优先证明架构边界和可运行性，后续性能优化方向是明确的。
+
+阶段记录：2026-06-05 通道点击选择与高亮反馈
+----------------------------------
+已经完成：
+- VideoWidget 增加 clicked 信号，点击画面即可选择对应 Channel。
+- 当前选中通道显示蓝色高亮边框，未选中通道显示弱边框。
+- 点击画面会同步更新 Channel 下拉框、Source 输入框、Start/Stop 状态和 Snapshot 目标。
+
+面试高频问题 29：为什么要做通道选中态，而不是只用下拉框？
+--------------------------------
+答：多路视频客户端最容易出现误操作，比如用户以为正在操作右下角画面，实际 Start/Stop 或 Snapshot 作用在左上角。通道点击选择和高亮反馈可以让“当前操作对象”明确可见。实现上没有把业务逻辑写进 VideoWidget，VideoWidget 只发 clicked 信号和绘制 selected 状态；真正的通道索引、source、worker 生命周期仍然由 MainWindow 管理。这体现了 UI 表现和业务调度的边界。
+
+阶段记录：2026-06-05 检测结果叠加层
+----------------------------------
+已经完成：
+- 新增 DetectionResult / DetectionResults，用归一化坐标表示检测框。
+- StreamWorker 随视频帧输出 detectionsReady 信号。
+- VideoWidget 在视频画面上叠加绘制检测框、标签和置信度。
+- 当前阶段使用轻量规则结果演示检测通路：合成视频跟踪移动目标，真实解码视频显示中心 ROI 示例。
+- 后续接入 ONNX Runtime 时，可以只替换检测结果来源，UI 叠加层和多通道绑定不用重构。
+
+面试高频问题 30：为什么检测框用归一化坐标，而不是像素坐标？
+--------------------------------
+答：视频在 UI 中会被等比例缩放，单路大画面和四宫格小画面尺寸也不同。如果检测结果直接存像素坐标，显示层必须关心原图分辨率和缩放比例，容易写死。项目中 DetectionResult 使用 0-1 的归一化坐标，VideoWidget 绘制时再映射到当前实际显示区域。这样 640x360、1280x720、单路、四宫格都可以复用同一套叠加逻辑。
+
+面试高频问题 31：现在还没接 ONNX，为什么先做检测结果叠加？
+--------------------------------
+答：智能视频客户端可以拆成两段：第一段是模型或规则产生检测结果，第二段是把检测结果和视频帧同步展示。先把 DetectionResult、detectionsReady 信号和 VideoWidget 叠加层做好，相当于把“AI 结果通路”打通。后面把轻量规则替换成 YOLOv8n/ONNX Runtime 时，UI 和多通道调度不用大改，只需要让推理模块输出同样格式的 DetectionResults。
+
+阶段记录：2026-06-05 ONNX Runtime + YOLOv8n CPU 推理接入
+----------------------------------
+已经完成：
+- ONNX Runtime CPU 依赖放在 third_party/onnxruntime。
+- YOLOv8n ONNX 模型放在 resources/models/yolov8n.onnx。
+- 新增 OnnxDetector，负责模型加载、letterbox 前处理、ONNX Runtime 推理、YOLO 输出解析、NMS 和坐标映射。
+- 新增 OnnxSelfTest.exe，可不启动 GUI 直接验证模型推理链路。
+- StreamWorker 限频调用 ONNX 推理，推理失败时回退到规则 ROI。
+- 当前 CPU 单次推理约 150-170ms，因此第一版采用限频推理，不阻塞每一帧显示。
+
+面试高频问题 32：ONNX Runtime 在项目里怎么初始化？
+--------------------------------
+答：项目使用 ONNX Runtime CPU 版。因为当前 Qt 工具链是 MinGW，而官方 Windows 预编译包主要提供 MSVC import library，所以没有直接链接 onnxruntime.lib，而是通过 QLibrary 动态加载 onnxruntime.dll，再使用 ORT_API_MANUAL_INIT 初始化 ONNX Runtime C++ API。这样避免 MinGW/MSVC 链接库兼容问题，同时仍然能使用 C++ API 管理 Env、Session、Tensor 和 Run。
+
+面试高频问题 33：YOLOv8n 前处理做了什么？
+--------------------------------
+答：输入帧先从 QImage 转成模型需要的通道数据，然后做 640x640 letterbox，保持原图宽高比，不拉伸目标形状。空白区域使用 114 填充；像素归一化到 0-1；最后按 CHW 格式组织成 float32 tensor。保留 scale、padX、padY，用于后处理时把检测框从模型输入坐标映射回原图坐标。
+
+面试高频问题 34：NMS 和坐标映射怎么做？
+--------------------------------
+答：YOLOv8n 输出是 [1,84,8400]，前 4 个值是候选框，后面是 80 个类别分数。项目先按置信度阈值过滤候选框，再对同类别框做 NMS，去掉 IoU 过高的重复框。坐标映射时先减去 letterbox padding，再除以缩放比例还原到原图，最后转换为 0-1 归一化坐标交给 VideoWidget 绘制。
+
+面试高频问题 35：为什么不每一帧都推理？
+--------------------------------
+答：CPU 上 YOLOv8n 单帧推理大约 150-170ms，而视频通常是 25-30 FPS，每帧推理一定会堆积延迟。项目第一版采用限频推理，例如每 5 帧或约 200ms 推理一次，视频显示继续保持实时，检测结果复用到后续帧。实时视频分析里宁可少推几帧，也不能让画面延迟越堆越高。
+
+面试高频问题 36：为什么要做 OnnxSelfTest？
+--------------------------------
+答：OnnxSelfTest 把“模型加载和推理是否正常”从 GUI 播放链路里拆出来。GUI 如果没有框，可能是视频解码、线程分发、绘制、模型加载、后处理等很多环节的问题；先跑 OnnxSelfTest 可以单独验证 ONNX Runtime、模型输入输出、推理耗时和检测数量。它还会保存 captures/onnx_self_test_result.png，方便做项目展示和排障对比。
+
+面试高频问题 37：命令行工具为什么用 QGuiApplication？
+--------------------------------
+答：OnnxSelfTest 虽然是命令行工具，但它会用 QPainter 和字体资源把检测框画到图片上。在 Qt/Windows 下，涉及图形和字体资源时需要 QGuiApplication 初始化相关子系统；如果只用 QCoreApplication，可能在绘制文字或字体度量时崩溃。这个问题也说明工程里要按实际资源使用选择 Qt application 类型。
+
+阶段记录：2026-06-05 每通道 AI 开关与置信度阈值
+----------------------------------
+已经完成：
+- GUI 增加 AI 开关和 Conf 置信度阈值。
+- 每个 Channel 保存自己的 AI 配置。
+- StreamWorker 启动时接收 AnalysisOptions，后台线程使用固定配置。
+- 播放过程中锁定 Source、AI 开关和阈值，停止后才能修改。
+
+面试高频问题 38：为什么要把置信度阈值做成可配置？
+--------------------------------
+答：目标检测不是只有“模型能跑”就够了。不同场景对误检和漏检的容忍度不同，比如安防监控可能更关心不要漏人，工业检测可能更关心减少误报。置信度阈值可配置后，可以根据场景调节召回率和精确率。项目里把阈值传入 OnnxDetector，而不是写死在后处理里，说明推理模块和业务配置是解耦的。
+
+面试高频问题 39：为什么播放中锁定 AI 配置？
+--------------------------------
+答：当前第一版 worker 启动时读取 AI 开关和阈值，运行过程中不动态修改。如果 UI 播放时允许改阈值，但 worker 还在用旧参数，就会出现界面显示和实际行为不一致。项目选择播放中锁定配置，停止后修改再启动，保证状态简单可靠。后续如果要支持热更新，可以通过线程安全的配置消息或 atomic 参数同步实现。
+
+阶段记录：2026-06-05 检测事件日志面板
+----------------------------------
+已经完成：
+- GUI 底部增加 Detection Events 日志列表。
+- 每条事件记录包含时间、通道、类别、置信度和目标框归一化位置。
+- 每个通道做 1 秒事件限频，避免 UI 被每帧检测结果刷爆。
+- 日志最多保留 120 行，防止长时间运行内存无限增长。
+
+面试高频问题 40：为什么检测结果除了画框，还要记录事件？
+--------------------------------
+答：真实智能视频客户端不只是给人看画面，还要把检测结果变成可追踪的业务事件。比如安防场景要知道什么时候哪个通道检测到了人，工业场景要知道哪个工位出现了异常。项目里把 DetectionResults 转成事件日志，说明检测结果可以进一步联动告警、截图、录像和持久化，而不是停留在视觉 demo。
+
+面试高频问题 41：为什么事件日志要限频？
+--------------------------------
+答：视频检测通常每秒会产生多次结果，如果每一帧、每一个目标都直接插入 UI 日志，界面会频繁刷新，内存也会持续增长。项目对每个通道做 1 秒限频，并限制日志最多 120 行，这体现了实时系统里常见的背压思路：保留有价值的信息，但不能让日志系统反过来拖慢主业务。
+
+阶段记录：2026-06-05 检测事件 CSV 落盘
+----------------------------------
+已经完成：
+- 检测事件同步写入 logs/detection_events.csv。
+- CSV 记录 timestamp、channel、label、confidence、x、y、width、height。
+- GUI 增加 Clear Events 和 Open Logs 按钮。
+- 日志文件仍保存在项目目录内，便于演示、复盘和归档。
+
+面试高频问题 42：为什么第一版日志选择 CSV？
+--------------------------------
+答：CSV 足够轻量，方便开发阶段快速验证事件内容，也方便用 Excel、脚本或文本编辑器查看。当前项目重点是证明检测事件能够从模型结果进入业务记录链路，而不是一开始就引入数据库复杂度。后续如果要做生产化，可以把同样的事件结构写入 SQLite、消息队列或服务端 API。
+
+面试高频问题 43：为什么日志文件也放在项目目录？
+--------------------------------
+答：这是为了演示可复现和环境整洁。项目依赖、模型、测试资源、截图和日志都集中在项目目录里，换机器或面试演示时容易打包和定位，也不会把临时产物散落到系统目录。这个习惯能体现工程边界意识。
+
+面试高频问题 36：为什么 ONNX Runtime DLL 加载路径不能用相对路径？
+--------------------------------------------------
+答：代码里 QFileInfo("third_party/onnxruntime/...").absoluteFilePath() 的解析基准是进程当前工作目录（CWD），而不是 exe 所在目录。从 VS Code、终端、文件管理器双击启动时 CWD 可能不同，导致 onnxruntime.dll 加载失败 → ONNX 初始化失败 → 回退到假 ROI 框（实际修 bug 时发现就是这个原因）。
+
+项目修复方案：defaultOnnxRuntimeDllPath() 先检查 QCoreApplication::applicationDirPath() + onnxruntime.dll（CMake POST_BUILD 已经把 DLL 复制到 exe 同目录），文件存在就用这个路径；不存在才回退相对路径。这样无论从什么位置启动程序，DLL 查找都是稳定的。
+
+关键词：
+- QCoreApplication::applicationDirPath()
+- QFileInfo::absoluteFilePath()
+- CWD vs exe directory
+- QLibrary dynamic loading
+- CMake POST_BUILD copy_if_different
+
+阶段记录：2026-06-06 客户端封装摄像头 RTSP 推流
+----------------------------------
+已经完成：
+- GUI 增加 Start Camera Stream / Stop Camera Stream。
+- 用 QProcess 在客户端内部管理 MediaMTX 和 FFmpeg 进程。
+- FFmpeg 可执行文件放入 tools/ffmpeg/bin/ffmpeg.exe，客户端优先使用项目内依赖，避免演示时依赖外部 D 盘路径。
+- 默认采用当前机器验证通过的 Integrated Camera、640x360、30 FPS、yuyv422 采集参数。
+- Start Camera Stream 会自动填入 rtsp://127.0.0.1:8554/camera，避免再手动执行 push_camera_rtsp.ps1。
+- Stop Camera Stream 会停止由客户端启动的 FFmpeg 推流进程和 MediaMTX 服务进程。
+- 保留 tools 下的命令行脚本，作为排障和对照验证工具。
+
+面试高频问题 44：为什么要把摄像头推流封装进客户端，而不是继续用命令行？
+--------------------------------
+答：命令行适合开发阶段验证链路，比如单独判断 DirectShow 摄像头采集、FFmpeg 编码或 RTSP 服务端是否正常。但真正的客户端项目不能要求用户先开一个终端启动 MediaMTX，再开一个终端推 FFmpeg，最后再回到 GUI 拉流。项目里把这部分封装到 MainWindow 中，用 QProcess 管理外部进程生命周期，让“启动本机摄像头 RTSP 流”成为客户端能力，同时保留命令行脚本用于排障。
+
+面试高频问题 45：QProcess 管外部进程时要注意什么？
+--------------------------------
+答：第一，要避免重复启动，所以启动前检查进程是否已经运行。第二，要消费子进程输出，否则 FFmpeg 长时间输出日志可能填满缓冲区。第三，停止时先 terminate，超时后 kill 兜底，避免残留进程占用摄像头或 8554 端口。第四，程序退出时要统一释放这些进程，否则下次启动可能出现摄像头被占用或 RTSP 端口冲突。第五，出错时要在 UI 状态栏提示，而不是让程序崩溃。
+
+面试高频问题 46：为什么摄像头参数固定为 640x360 / yuyv422 / 30 FPS？
+--------------------------------
+答：这是当前电脑通过 FFmpeg DirectShow 实测能稳定采集的格式。之前默认格式可能被 ToDesk、系统相机权限或设备协商影响，出现打开设备成功但 0 帧输出的问题。指定 video_size、framerate 和 pixel_format 后，FFmpeg 不再依赖默认协商，采集链路更稳定。当前版本已经把设备名、分辨率、帧率和像素格式做成 GUI 可配置项，默认值仍使用这组稳定配置。
+
+阶段记录：2026-06-06 Runtime Monitor 运行状态面板
+----------------------------------
+已经完成：
+- GUI 增加 Runtime Monitor 区域。
+- 每个 Channel 显示 Playing/Idle、Frame、FPS、分辨率、AI 模式、推理耗时、检测数量和事件数量。
+- 复用 frameReady、inferenceStatsChanged 和检测事件日志链路，不改动 FFmpeg 解码和 ONNX 推理核心模块。
+- Clear Events 会同步清零事件数量，停止通道后监控行会刷新为 Idle。
+
+面试高频问题 47：为什么要做 Runtime Monitor，而不是只显示视频画面？
+--------------------------------
+答：音视频项目不能只靠“看起来流畅”判断状态。Runtime Monitor 能把每路视频的帧率、帧号、分辨率、AI 推理耗时、检测数量和事件数量直接暴露出来。这样出问题时能快速缩小范围：FPS 低可能是解码或 UI 刷新问题；推理耗时高可能是模型或限频策略问题；检测数量有但事件数量不增长，可能是事件限频或日志链路问题。这个面板体现的是实时系统的可观测性。
+
+面试高频问题 48：这个监控面板的数据从哪里来？
+--------------------------------
+答：视频指标来自 StreamWorker 的 frameReady 信号，包括 QImage、frame serial 和 FPS；AI 指标来自 inferenceStatsChanged 信号，包括推理模式、耗时、检测数量和说明文本；事件数量来自 MainWindow 的 appendDetectionEvents。也就是说，监控面板没有侵入 FFmpeg 解码器和 ONNX 推理模块，只是在 UI 层汇总已有信号，这样风险低，也保持模块边界清晰。
+
+面试高频问题 49：Runtime Monitor 对后续性能优化有什么帮助？
+--------------------------------
+答：它给后续优化提供了观测入口。比如要优化延迟，可以先看视频 FPS 是否稳定，再看 ONNX 推理耗时是否超过限频阈值；要优化多路播放，可以观察每个 Channel 是否独立下降，判断是单路源问题还是全局资源问题；要优化告警链路，可以看检测数量和事件数量是否匹配。后续可以继续扩展解码耗时、丢帧数、重连次数、端到端延迟等指标。
+
+阶段记录：2026-06-07 Camera Diagnostics 摄像头链路诊断
+----------------------------------
+已经完成：
+- GUI 增加 Camera Diagnostics 状态行。
+- 展示 RTSP 服务端和 FFmpeg 推流进程的 Running/Idle 状态。
+- 保留 MediaMTX/FFmpeg 最后一条关键输出，过滤 frame= 进度行和普通 x264 统计行。
+- 启动失败、运行错误、进程退出时会更新诊断摘要。
+
+面试高频问题 50：为什么外部进程输出不能直接吞掉？
+--------------------------------
+答：摄像头推流链路有很多外部依赖，包括 DirectShow 设备、FFmpeg 采集和编码、MediaMTX 端口监听、RTSP 发布。如果把输出完全吞掉，失败时只能靠猜，比如到底是摄像头被占用、设备名错了、端口占用，还是 FFmpeg 参数不兼容。项目里把关键输出提取到 Camera Diagnostics，能让客户端直接给出排障线索。
+
+面试高频问题 51：为什么不把 FFmpeg 日志全部显示出来？
+--------------------------------
+答：FFmpeg 正常运行时会频繁输出 frame=、fps、bitrate 等进度信息，如果全部刷到 UI，会影响可读性，也可能带来额外刷新开销。当前实现只保留最后一条关键输出，并过滤高频进度行和普通编码统计行，既保留排障价值，又避免日志刷屏。真正需要完整日志时，仍然可以用 tools 下的命令行脚本单独排查。
+
+面试高频问题 52：Camera Diagnostics 和 Runtime Monitor 有什么区别？
+--------------------------------
+答：Runtime Monitor 关注视频分析链路本身，比如每路 FPS、推理耗时、检测数量和事件数量；Camera Diagnostics 关注摄像头推流的外部进程链路，比如 MediaMTX 是否运行、FFmpeg 是否发布成功、最近有没有设备或端口错误。一个看“业务运行指标”，一个看“外部依赖状态”，两者组合起来更容易定位问题。
+
+阶段记录：2026-06-07 摄像头采集参数 GUI 配置
+----------------------------------
+已经完成：
+- GUI 增加 Camera 设置行，可配置设备名、分辨率、FPS 和像素格式。
+- 默认值保持 Integrated Camera / 640x360 / 30 FPS / yuyv422。
+- FFmpeg 推流命令从界面读取参数，不再把摄像头参数写死。
+- 推流运行时锁定配置控件，避免界面显示值和实际进程参数不一致。
+- Camera Diagnostics 会显示当前推流使用的参数摘要。
+
+面试高频问题 53：为什么摄像头参数要做成可配置？
+--------------------------------
+答：不同机器、摄像头驱动和 DirectShow 协商结果不一样，固定参数只适合开发机演示。如果换一台电脑，设备名可能不是 Integrated Camera，支持的分辨率和像素格式也可能不同。把设备名、分辨率、FPS 和 pixel format 暴露到 GUI 后，既保留默认稳定配置，又能在不同环境下快速调整，项目可复现性更强。
+
+面试高频问题 54：为什么推流运行时要锁定摄像头配置？
+--------------------------------
+答：FFmpeg 进程启动后已经拿到了固定的采集参数，如果运行中允许用户改 UI 控件，界面显示的参数会和实际进程使用的参数不一致，排障时容易误判。当前设计是在推流运行时锁定设备名、分辨率、FPS 和像素格式，停止后再允许修改。这样状态更简单，也符合第一版客户端稳定优先的原则。
+
+面试高频问题 55：为什么没有一开始就自动枚举所有摄像头格式？
+--------------------------------
+答：自动枚举当然可以做，但它会引入更多平台细节和 UI 复杂度。当前项目目标是稳定完成智能视频客户端主链路，所以先提供常用分辨率和像素格式选项，并保留 tools/probe_camera_formats.ps1 作为排障工具。后续可以把 DirectShow 枚举结果解析进 GUI，形成自动设备列表和格式列表。
+
+阶段记录：2026-06-07 面试演示手册与验收清单
+----------------------------------
+已经完成：
+- 新增 docs/demo_playbook.md。
+- 整理 5 分钟演示流程：本地样例、摄像头 RTSP、ONNX 检测、事件日志、四宫格、多通道、截图。
+- 整理故障演示：模型缺失 fallback、摄像头格式错误、RTSP 端口冲突。
+- 整理 Final Acceptance Checklist，用于面试前验收项目状态。
+
+面试高频问题 56：为什么还要写 demo_playbook，而不是直接打开程序演示？
+--------------------------------
+答：复杂项目如果只靠现场临时点，很容易漏掉关键亮点，比如自测工具、Camera Diagnostics、Runtime Monitor、事件 CSV、fallback 等。demo_playbook 把演示顺序、每一步要证明什么、失败时怎么解释都固定下来。这样面试时可以稳定展示完整链路，也能体现项目有验收意识，而不是只写完功能就结束。
+
+面试高频问题 57：这个项目怎么证明不是只做了 UI？
+--------------------------------
+答：演示时先跑 DecodeSelfTest 证明 FFmpeg 解码链路独立可用，再跑 OnnxSelfTest 证明 ONNX Runtime 和 YOLOv8n 推理链路独立可用。GUI 中再展示本地视频/RTSP 拉流、多通道 worker、检测框叠加、事件日志、Runtime Monitor 和 Camera Diagnostics。也就是说，每个核心模块都有可运行证据，不是只靠界面截图。
+
+阶段记录：2026-06-07 一键自动验收脚本
+----------------------------------
+已经完成：
+- 新增 tools/run_acceptance_checks.ps1。
+- 自动检查样例视频、测试图、YOLOv8n 模型、MediaMTX、项目内 FFmpeg。
+- 自动执行构建、DecodeSelfTest、OnnxSelfTest。
+- 自动检查 onnxruntime.dll、ONNX 可视化结果、demo_playbook 和面试帮助文档。
+
+面试高频问题 58：为什么要做一键验收脚本？
+--------------------------------
+答：项目模块多以后，面试前只靠人工检查很容易漏掉依赖或产物，比如模型文件、onnxruntime.dll、样例视频、自测程序。run_acceptance_checks.ps1 把构建、资源检查、解码自测、ONNX 自测和关键产物检查串起来，能快速证明当前环境处于可演示状态。这体现的是工程验收意识，而不是写完代码就算完成。
+
+面试高频问题 59：一键验收脚本能不能代替 GUI 测试？
+--------------------------------
+答：不能完全代替。它主要验证自动化能覆盖的部分，比如资源、构建、解码链路和 ONNX 推理链路。GUI 手动测试还要验证摄像头启动、通道切换、四宫格显示、截图、事件列表、Camera Diagnostics 等交互行为。所以项目把自动验收脚本和 demo_playbook 结合起来：脚本负责基础可信度，手册负责完整演示流程。
+
+阶段记录：2026-06-07 每通道推理限频配置
+----------------------------------
+已经完成：
+- StreamWorker::AnalysisOptions 增加 inferenceIntervalMs。
+- GUI 增加 Infer 配置项，默认 200ms，范围 50ms 到 2000ms。
+- 每个 Channel 独立保存推理间隔。
+- 播放中锁定 Infer 配置，避免 UI 和 worker 状态不一致。
+
+面试高频问题 60：为什么 YOLO 推理要做限频？
+--------------------------------
+答：CPU 上 YOLOv8n 单帧推理通常比视频帧间隔慢，如果 25-30 FPS 的视频每帧都推理，会导致处理队列堆积，画面延迟越来越高。限频推理的思路是视频显示尽量保持实时，AI 检测按固定间隔运行，检测结果复用到后续帧。这样牺牲一点检测刷新频率，换取整体实时性。
+
+面试高频问题 61：为什么推理间隔要做成每通道可配置？
+--------------------------------
+答：不同通道的业务价值和资源压力不一样。主监控画面可能希望 100-200ms 推理一次，低优先级通道可以 500ms 或 1000ms 推理一次。每通道配置可以让 CPU 资源分配更灵活，也更接近真实多路视频客户端的策略。

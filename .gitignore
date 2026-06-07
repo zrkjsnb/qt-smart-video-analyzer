@@ -1,0 +1,41 @@
+# Build output
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Runtime generated files
+captures/
+logs/
+*.log
+*.err.log
+*.tmp
+
+# Local dependencies and downloaded binaries
+third_party/
+tools/ffmpeg/
+tools/mediamtx/*.exe
+tools/mediamtx/*.zip
+
+# Large model artifacts
+resources/models/*.onnx
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+Thumbs.db
+Desktop.ini
+
+# Generated Qt/CMake autogen files
+*_autogen/
+moc_*.cpp
+qrc_*.cpp
+ui_*.h
